@@ -31,8 +31,6 @@ def load_state():
     if not os.path.exists(STATE_FILE):
         return {
             "MaxDownloadedId": 0,
-            "MinDownloadedId": 999999999,
-            "LastPageChecked": 1,
             "LastPageNumber": 0,
             "CompletedRun": False,
             "LastDownloadedId": 0,
@@ -236,6 +234,9 @@ def process_page(page_number, existing_ids, state):
 
     articles = soup.find_all("article")
 
+    highest_id_on_page = 0
+    new_images_found = 0
+
     for article in articles:
         classes = article.get("class", [])
 
@@ -251,8 +252,15 @@ def process_page(page_number, existing_ids, state):
         if image_id is None:
             continue
 
+        highest_id_on_page = max(
+            highest_id_on_page,
+            image_id,
+        )
+
         if image_id in existing_ids:
             continue
+
+        new_images_found += 1
 
         title_tag = article.select_one(".entry-title")
         description = (
@@ -261,11 +269,7 @@ def process_page(page_number, existing_ids, state):
             else f"image_{image_id}"
         )
 
-        tags = [
-            cls[4:]
-            for cls in classes
-            if cls.startswith("tag-")
-        ]
+        tags = [cls[4:] for cls in classes if cls.startswith("tag-")]
 
         img_tag = article.find("img")
 
@@ -274,9 +278,7 @@ def process_page(page_number, existing_ids, state):
 
         image_url = get_best_image_url(img_tag)
 
-        ext = os.path.splitext(
-            image_url.split("?")[0]
-        )[1]
+        ext = os.path.splitext(image_url.split("?")[0])[1]
 
         safe_desc = sanitize_filename(description)
 
@@ -284,36 +286,29 @@ def process_page(page_number, existing_ids, state):
 
         filepath = IMAGE_DIR / filename
 
-        # print(f"Downloading {image_id}")
-
         download_file(image_url, filepath)
 
-        if image_id not in existing_ids:
-            append_csv(
-                image_id,
-                tags,
-                description,
-                filename,
-            )
+        append_csv(
+            image_id,
+            tags,
+            description,
+            filename,
+        )
 
         state["LastDownloadedId"] = image_id
-        save_state(state)
 
         existing_ids.add(image_id)
 
-        state["MaxDownloadedId"] = max(
-            state["MaxDownloadedId"],
-            image_id,
-        )
-
-        state["MinDownloadedId"] = min(
-            state["MinDownloadedId"],
-            image_id,
-        )
+        state["MaxDownloadedId"] = max(state["MaxDownloadedId"], image_id)
 
         save_state(state)
 
         time.sleep(0.2)
+
+    return {
+        "highest_id": highest_id_on_page,
+        "new_images": new_images_found,
+    }
 
 
 def main():
@@ -330,49 +325,53 @@ def main():
 
     old_last_page = state["LastPageNumber"]
 
+    max_downloaded_before_run = state["MaxDownloadedId"]
+
+    state["CompletedRun"] = False
     state["LastPageNumber"] = current_last_page
 
     save_state(state)
 
-    # New pages appeared
-    if current_last_page > old_last_page > 0:
-        start_page = 1
-        end_page = current_last_page
-    else:
-        start_page = state["LastPageChecked"]
-        end_page = current_last_page
+    # ========================================
+    # PHASE 1
+    # Check only the newest pages until
+    # we encounter already-known IDs.
+    # ========================================
+    page_number = 1
 
-    pages = range(start_page, end_page + 1)
-
-    state["CompletedRun"] = False
-    save_state(state)
-
-    for page_number in tqdm(
-        pages,
-        desc="Pages",
-        unit="page",
-    ):
+    while page_number <= current_last_page:
         try:
-            process_page(
-                page_number,
-                existing_ids,
-                state,
-            )
+            result = process_page(page_number, existing_ids, state)
 
-            state["LastPageChecked"] = page_number
-            save_state(state)
+            if result["highest_id"] <= max_downloaded_before_run:
+                break
 
+            page_number += 1
         except Exception as e:
-            print(
-                f"Error on page {page_number}: {e}"
-            )
+            print(f"Error on page {page_number}: {e}")
+            page_number += 1
 
-    print("Done")
+    # ========================================
+    # PHASE 2
+    # If new archive pages appeared,
+    # only scan those pages.
+    # ========================================
+    if old_last_page > 0 and current_last_page > old_last_page:
+
+        archive_pages = range(old_last_page, current_last_page + 1)
+
+        for page_number in tqdm(archive_pages, desc="Archive pages", unit="page"):
+            try:
+                process_page(page_number, existing_ids, state)
+            except Exception as e:
+                print(f"Error on page {page_number}: {e}")
 
     sort_csv()
 
     state["CompletedRun"] = True
     save_state(state)
+
+    print("Done")
 
 
 if __name__ == "__main__":
